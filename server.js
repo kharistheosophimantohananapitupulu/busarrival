@@ -4,9 +4,6 @@ import fetch from "node-fetch";
 const app = express();
 const PORT = 3000;
 
-// Ganti dengan API Key LTA kamu
-const LTA_API_KEY = "eD3ZWKbYRxSoUt8cWzTWRw=="; // <-- Gunakan API Key yang sama dengan yang ada di kode Particle
-
 app.get("/bus-arrival", async (req, res) => {
   const { busStopCode, serviceNo } = req.query;
 
@@ -15,30 +12,31 @@ app.get("/bus-arrival", async (req, res) => {
   }
 
   try {
-    // Perbaikan: gunakan hostname yang benar
-    const url = new URL("http://datamall2.lta.gov.sg/ltaodataservice/BusArrivalv2");
-    url.searchParams.append("BusStopCode", busStopCode);
-    if (serviceNo) url.searchParams.append("ServiceNo", serviceNo);
+    const url = new URL("https://arrivelah2.busrouter.sg/");
+    url.searchParams.append("id", busStopCode);
+    if (serviceNo) url.searchParams.append("service", serviceNo);
 
-    const response = await fetch(url, {
-      headers: {
-        AccountKey: LTA_API_KEY,
-        accept: "application/json",
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(`LTA API error: ${response.status}`);
-    }
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`API error: ${response.status}`);
 
     const data = await response.json();
-    res.json(data);
+
+    // Normalisasi → kirim ms ke Photon
+    const services = (data.services || []).map(svc => ({
+      no: svc.no || "N/A",
+      next: svc.next?.duration_ms || null,
+      next2: svc.next2?.duration_ms || null,
+      next3: svc.next3?.duration_ms || null
+    }));
+
+    res.json({ services });
   } catch (error) {
-    console.error(error);
+    console.error("[Server Error]", error);
     res.status(500).json({ error: "Gagal mengambil data Bus Arrival" });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Server jalan di http://localhost:${PORT}`);
+// Jalankan di semua interface (0.0.0.0)
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`🚀 Server jalan di http://0.0.0.0:${PORT}`);
 });

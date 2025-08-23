@@ -2,103 +2,123 @@
 #include "HttpClient.h"
 #include "ArduinoJson.h"
 
-// =======================
-// API LTA Datamall
-// =======================
 HttpClient http;
 
 http_header_t headers[] = {
-    { "AccountKey", "eD3ZWKbYRxSoUt8cWzTWRw==" },
     { "accept", "application/json" },
-    { NULL, NULL } // Penutup wajib
+    { NULL, NULL }
 };
 
 http_request_t request;
 http_response_t response;
 
-String busStopCode = "83139";   // contoh kode halte bus SG
+String busStopCode = "83139"; // kode halte
 
-// =======================
-// Fungsi hitung selisih menit
-// =======================
-int calcMinutes(const char* isoTime) {
-    if (isoTime == nullptr || strlen(isoTime) == 0) return -1;
+// --- Fallback parser kalau server kirim string ISO (optional) ---
+int minutesFromIso(const char* iso) {
+    if (!iso) return -1;
+    size_t len = strlen(iso);
+    if (len < 19) return -1;
 
-    int year, month, day, hour, minute, second;
-    if (sscanf(isoTime, "%d-%d-%dT%d:%d:%d",
-                &year, &month, &day, &hour, &minute, &second) != 6) {
-        return -1;
+    // Ambil "YYYY-MM-DDTHH:MM:SS"
+    char dt[20];
+    strncpy(dt, iso, 19);
+    dt[19] = '\0';
+
+    int Y, M, D, h, m, s;
+    if (sscanf(dt, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) != 6) return -1;
+
+    // Hitung offset timezone jika ada, contoh "+08:00" atau "-07:00"
+    int sign = 0, tzh = 0, tzm = 0;
+    if (len >= 25 && (iso[19] == '+' || iso[19] == '-')) {
+        sign = (iso[19] == '+') ? +1 : -1;
+        if (sscanf(iso + 20, "%2d:%2d", &tzh, &tzm) != 2) { tzh = 0; tzm = 0; }
     }
 
-    time_t now = Time.now();
-
     struct tm t = {0};
-    t.tm_year = year - 1900;
-    t.tm_mon  = month - 1;
-    t.tm_mday = day;
-    t.tm_hour = hour;
-    t.tm_min  = minute;
-    t.tm_sec  = second;
+    t.tm_year = Y - 1900;
+    t.tm_mon  = M - 1;
+    t.tm_mday = D;
+    t.tm_hour = h;
+    t.tm_min  = m;
+    t.tm_sec  = s;
 
-    time_t busTime = mktime(&t);
-    int diff = (busTime - now) / 60;
+    time_t now = Time.now();         // UTC
+    time_t target = mktime(&t);      // dianggap local; kita koreksi offset manual
+    long tzsec = sign * (tzh * 3600L + tzm * 60L);
 
-    return diff >= 0 ? diff : 0;
+    long diffMin = (long)((target - now) + tzsec) / 60L;
+    return diffMin >= 0 ? (int)diffMin : -1;
 }
 
-// =======================
-// Fungsi setup
-// =======================
+// Konversi JsonVariant ke menit ke depan (ms → menit, atau ISO → menit)
+int toMinutes(JsonVariant v) {
+    if (v.isNull()) return -1;
+
+    // Angka (ms)
+    if (v.is<long>() || v.is<long long>() || v.is<unsigned long>() || v.is<double>()) {
+        long ms = v.as<long>();              // konversi paksa ke long
+        return (ms >= 0) ? (int)(ms / 60000) : -1;
+    }
+
+    // String (ISO 8601)
+    if (v.is<const char*>()) {
+        const char* s = v.as<const char*>();
+        return minutesFromIso(s);
+    }
+
+    return -1;
+}
+
 void setup() {
     Serial.begin(9600);
     waitFor(Serial.isConnected, 10000);
-    Serial.println("=== Particle Photon Bus Arrival ===");
+    Serial.println("=== Bus Arrival Monitor ===");
 
     WiFi.on();
     WiFi.connect();
-    while (WiFi.connecting()) {
-        Serial.print(".");
-        delay(500);
-    }
+    while (WiFi.connecting()) { Serial.print("."); delay(500); }
     Serial.println("\nWiFi connected!");
+
+    Particle.syncTime();                   // pastikan waktu sinkron
+    waitUntil(Particle.syncTimeDone);
 }
 
-// =======================
-// Fungsi loop
-// =======================
 void loop() {
-    // Pastikan hanya satu metode request yang aktif
-    request.hostname = "datamall2.lta.gov.sg";
-    request.port = 80; // Gunakan port 80 untuk HTTP
-    request.path = "/ltaodataservice/BusArrivalv2?BusStopCode=" + busStopCode;
-    
-    // Baris ini yang menyebabkan error, jadi kita hapus atau komentari
-    // request.hostname = "192.168.100.39";
-    // request.port = 3000;
-    // request.path = "/bus-arrival?busStopCode=" + busStopCode;
+    request.hostname = "192.168.100.39";   // ganti sesuai IPv4 laptop
+    request.port = 3000;
+    request.path = "/bus-arrival?busStopCode=" + busStopCode;
 
-    Serial.println("\nMengambil data dari API...");
+    Serial.println("\n=== Debug Request ===");
+    Serial.print("Requesting: http://"); Serial.print(request.hostname);
+    Serial.print(":"); Serial.print(request.port); Serial.println(request.path);
+
     http.get(request, response, headers);
 
     if (response.status == 200) {
-        // Parsing JSON
-        StaticJsonDocument<4096> doc;
-        DeserializationError error = deserializeJson(doc, response.body.c_str());
+        // Debug: lihat raw JSON yang diterima Photon
+        Serial.println("=== RAW RESPONSE ===");
+        Serial.println(response.body);
 
-        if (error) {
-            Serial.print("[Error] Parsing JSON gagal: ");
-            Serial.println(error.c_str());
+        DynamicJsonDocument doc(4096);
+        DeserializationError err = deserializeJson(doc, response.body.c_str());
+        if (err) {
+            Serial.print("[Error] JSON parse: "); Serial.println(err.c_str());
         } else {
-            JsonArray services = doc["Services"].as<JsonArray>();
+            JsonArray services = doc["services"].as<JsonArray>();
             for (JsonObject svc : services) {
-                const char* serviceNo = svc["ServiceNo"];
-                const char* nextBusStr = svc["NextBus"]["EstimatedArrival"];
-                const char* nextBus2Str = svc["NextBus2"]["EstimatedArrival"];
+                const char* no = svc["no"] | "N/A";
+                int m1 = toMinutes(svc["next"]);
+                int m2 = toMinutes(svc["next2"]);
+                int m3 = toMinutes(svc["next3"]);
 
-                int minutes1 = calcMinutes(nextBusStr);
-                int minutes2 = calcMinutes(nextBus2Str);
+                // Tampilan simpel: "Bus 15 → 5 min, 12 min, N/A"
+                auto fmt = [](int m) -> String {
+                    return (m >= 0) ? String(m) + " min" : String("N/A");
+                };
 
-                Serial.printf("Bus %s → %d min, %d min\n", serviceNo, minutes1, minutes2);
+                Serial.printf("Bus %s → %s, %s, %s\n",
+                              no, fmt(m1).c_str(), fmt(m2).c_str(), fmt(m3).c_str());
             }
         }
     } else {
@@ -107,5 +127,5 @@ void loop() {
         Serial.println(response.body);
     }
 
-    delay(60000); // tunggu 1 menit sebelum ambil data lagi
+    delay(15000);
 }
